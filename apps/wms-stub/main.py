@@ -341,12 +341,15 @@ async def _ensure_schema():
     """Pastikan schema lengkap secara idempotent (semua DDL pakai IF NOT EXISTS),
     termasuk tabel baru seperti push_outbox — tanpa destruktif ke data yang ada."""
     c = conn()
-    c.executescript(open(os.path.join(BASE, "db", "schema.sql")).read())
-    # Migrasi kolom untuk DB lama (CREATE TABLE IF NOT EXISTS tidak menambah kolom).
+    # Migrasi kolom HARUS jalan sebelum executescript: schema.sql membuat
+    # idx_orders_paid_at pada orders(paid_at), dan volume SQLite lama belum
+    # punya kolom itu sehingga executescript gagal sebelum ALTER dijalankan.
     cols = {r["name"] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
     for col, ddl in (("paid_at", "TEXT"), ("process_actor", "TEXT"), ("status_actor", "TEXT")):
         if col not in cols:
             c.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
+    c.commit()
+    c.executescript(open(os.path.join(BASE, "db", "schema.sql")).read())
     c.commit()
     c.close()
     global _auto_task

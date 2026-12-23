@@ -9,4 +9,4 @@ if [ ! -s "$DB_FILE" ]; then
   python db/seed.py
 fi
 echo "[perpack-replica] starting uvicorn on :${PORT:-8000}"
-exec uvicorn apps.wms-stub.main:app --host 0.0.0.0 --port "${PORT:-8000}"
+exec uvicorn apps.wms-stub.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers 1
