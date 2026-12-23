@@ -20,6 +20,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -350,6 +351,29 @@ async def _ensure_schema():
             c.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
     c.commit()
     c.executescript(open(os.path.join(BASE, "db", "schema.sql")).read())
+    # Order `paid` dari sebelum tabel order_items ada tidak punya baris item,
+    # sehingga worker menolaknya dengan items_missing. Backfill dari
+    # product_summary lama (format "qty SKU, qty SKU") hanya untuk order paid
+    # yang belum punya item; data order asli tidak diubah.
+    legacy = c.execute(
+        "SELECT o.id, o.reference_no, o.product_summary FROM orders o "
+        "WHERE o.status='paid' AND NOT EXISTS "
+        "(SELECT 1 FROM order_items i WHERE i.order_id=o.id)").fetchall()
+    for r in legacy:
+        parsed = []
+        for part in str(r["product_summary"] or "").split(","):
+            part = part.strip()
+            m = re.match(r"^(\d+)\s+(.+)$", part)
+            if m and int(m.group(1)) > 0 and m.group(2).strip():
+                parsed.append((m.group(2).strip(), int(m.group(1))))
+        if not parsed:
+            continue
+        for sku, qty in parsed:
+            c.execute(
+                "INSERT INTO order_items (order_id, order_ref, sku, qty, price, created_at) "
+                "SELECT ?, ?, ?, ?, 0, ? WHERE NOT EXISTS "
+                "(SELECT 1 FROM order_items WHERE order_id=? AND sku=?)",
+                (r["id"], r["reference_no"], sku, qty, now_iso(), r["id"], sku))
     c.commit()
     c.close()
     global _auto_task
