@@ -124,7 +124,67 @@ CREATE TABLE IF NOT EXISTS orders (
   status                    TEXT,
   status_mp                 TEXT,
   sent_at                   TEXT,
-  updated_at                TEXT
+  updated_at                TEXT,
+  paid_at                   TEXT,
+  process_actor             TEXT,
+  status_actor              TEXT
+);
+
+-- Baris item order (sumber picklist otomatis; jangan mengurai product_summary).
+CREATE TABLE IF NOT EXISTS order_items (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id    INTEGER NOT NULL,
+  order_ref   TEXT NOT NULL,
+  sku         TEXT NOT NULL,
+  qty         INTEGER NOT NULL,
+  price       INTEGER DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS picklists (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  picklist_no  TEXT UNIQUE NOT NULL,
+  order_id     INTEGER UNIQUE NOT NULL,
+  reference_no TEXT UNIQUE NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'open',
+  created_at   TEXT NOT NULL,
+  created_by   TEXT NOT NULL DEFAULT 'SYSTEM',
+  source       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS picklist_items (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  picklist_id INTEGER NOT NULL,
+  sku         TEXT NOT NULL,
+  qty         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auto_process_alerts (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id      INTEGER UNIQUE NOT NULL,
+  reference_no  TEXT NOT NULL,
+  paid_at       TEXT,
+  age_seconds   INTEGER NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'open',
+  created_at    TEXT NOT NULL,
+  resolved_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity      TEXT NOT NULL,
+  entity_id   TEXT,
+  action      TEXT NOT NULL,
+  actor       TEXT NOT NULL,
+  from_status TEXT,
+  to_status   TEXT,
+  detail      TEXT,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auto_process_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS webhook_events (
@@ -157,6 +217,57 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
   created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
 );
 
+-- Sprint 4 (3PL / logistik): dikelola di skema, bukan CREATE TABLE lazy runtime.
+CREATE TABLE IF NOT EXISTS order_exceptions (
+  reference_no TEXT PRIMARY KEY,
+  status       TEXT,
+  order_at     TEXT,
+  age_days     REAL,
+  reason       TEXT,
+  first_seen   TEXT,
+  last_seen    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shipment_simulations (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  reference_no TEXT,
+  status_before TEXT,
+  tracking_no  TEXT,
+  sent_at      TEXT,
+  created_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shipment_exceptions (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  reference_no TEXT NOT NULL,
+  awb          TEXT,
+  raw_status   TEXT,
+  reason       TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'open',
+  created_at   TEXT NOT NULL,
+  resolved_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shipment_alerts (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  reference_no TEXT NOT NULL,
+  awb          TEXT,
+  reason       TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'open',
+  created_at   TEXT NOT NULL,
+  resolved_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shipment_tracking (
+  reference_no TEXT PRIMARY KEY,
+  awb          TEXT,
+  status       TEXT,
+  raw_status   TEXT,
+  last_event_at TEXT,
+  delivered_at TEXT,
+  updated_at   TEXT
+);
+
 CREATE TABLE IF NOT EXISTS push_outbox (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   event_id   TEXT,
@@ -173,3 +284,8 @@ CREATE INDEX IF NOT EXISTS idx_components_variant ON variant_components(variant_
 CREATE INDEX IF NOT EXISTS idx_stocks_variant ON variant_stocks(variant_id);
 CREATE INDEX IF NOT EXISTS idx_images_variant ON variant_images(variant_id);
 CREATE INDEX IF NOT EXISTS idx_orders_channel ON orders(channel_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_picklists_order ON picklists(order_id);
+CREATE INDEX IF NOT EXISTS idx_picklist_items_picklist ON picklist_items(picklist_id);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
+CREATE INDEX IF NOT EXISTS idx_orders_paid_at ON orders(paid_at);

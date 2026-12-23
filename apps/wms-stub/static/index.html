@@ -230,6 +230,10 @@
   .drawer-head b{font-size:16px;font-weight:900;color:var(--navy)}
   .drawer-head .x{margin-left:auto;width:30px;height:30px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--mut);cursor:pointer;font-size:16px;line-height:1}
   .drawer-body{padding:8px 20px 24px;overflow:auto}
+  .statusctl{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
+  .statusctl label{display:block;font-size:12px;font-weight:800;color:var(--navy);margin-bottom:8px}
+  .statusctl .row{display:flex;gap:8px;align-items:center}
+  .statusctl .err{margin-top:8px;color:var(--red);font-size:12px}
   .kv{display:flex;justify-content:space-between;gap:16px;padding:11px 0;border-bottom:1px solid var(--line-2);font-size:13px}
   .kv span{color:var(--mut);flex-shrink:0}
   .kv b{font-weight:700;color:var(--navy);text-align:right;word-break:break-word}
@@ -1032,8 +1036,34 @@ function openOrder(i){
     if(k==='qty') v = fmt(v);
     html += `<div class="kv"><span>${esc(ORDER_LABEL[k]||k)}</span><b>${esc(v)}</b></div>`;
   }
+  html += `<div class="statusctl">
+    <label for="statusSelect">Ubah status manual (diaudit)</label>
+    <div class="row">
+      <select id="statusSelect" class="sortsel">
+        ${['paid','process','picking','packing','packed','ready_to_pickup','sent','completed','cancelled'].map(s=>`<option ${s===x.status?'selected':''}>${s}</option>`).join('')}
+      </select>
+      <button class="btn btn-primary btn-sm" id="statusApply" onclick="changeOrderStatus(${i})">Simpan status</button>
+    </div>
+    <div class="err" id="statusErr" style="display:none"></div>
+  </div>`;
   $('#drawerBody').innerHTML = html;
   $('#drawerOv').classList.add('open'); $('#drawer').classList.add('open');
+}
+async function changeOrderStatus(i){
+  const x = ORDER_ROWS[i]; if(!x) return;
+  const target = $('#statusSelect').value;
+  const err = $('#statusErr');
+  try {
+    const r = await fetch('/v1/open/sales-order/'+encodeURIComponent(x.id)+'/status', {
+      method:'POST', headers: authHeaders(), body: JSON.stringify({status: target})
+    });
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error((j && j.msg && j.msg.id) || ('HTTP '+r.status));
+    toast('Status: ' + j.data.from + ' → ' + j.data.to);
+    closeOrder(); loadSales();
+  } catch(e) {
+    err.style.display=''; err.textContent = e.message;
+  }
 }
 function closeOrder(){ $('#drawerOv').classList.remove('open'); $('#drawer').classList.remove('open'); }
 

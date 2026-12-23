@@ -13,6 +13,7 @@ diverifikasi (replica; tidak memegang secret produksi). Tanpa auth -> 401.
 Envelope: {"code":200,"msg":{"id":"Sukses","en":"Success"},"data":...,"metadata":{...}}
 """
 import base64
+import asyncio
 import hashlib
 import hmac
 import io
@@ -42,6 +43,10 @@ WMS_DB = os.getenv("WMS_DB_PATH") or os.path.join(BASE, "db", "wms.db")
 SLA_DAYS = 2.0
 OPEN_STATUSES = ("pending", "paid", "process", "packing", "picking", "packed")
 REASON_STALLED = "STALLED_NO_SENT_AT"
+# Order `sent` sudah memiliki sent_at, tetapi belum menjadi delivered/completed
+# lebih dari SLA. Kondisi ini berbeda dari order pra-sent yang belum punya
+# sent_at sehingga tidak boleh memakai kode alasan yang sama.
+REASON_STALLED_SENT = "STALLED_SENT_OVER_SLA"
 
 
 def _age_days(iso, now=None):
@@ -299,19 +304,66 @@ def auth_logout(authorization: str = Header(None)):
 # ============================ DB ============================
 
 def conn():
-    c = sqlite3.connect(WMS_DB)
+    c = sqlite3.connect(WMS_DB, timeout=30)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
     return c
 
 
+def write_conn():
+    """Koneksi dengan transaksi tulis eksklusif (BEGIN IMMEDIATE)."""
+    c = conn()
+    c.isolation_level = None
+    c.execute("BEGIN IMMEDIATE")
+    return c
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_ts(value):
+    if not value:
+        return None
+    s = str(value).strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+_auto_task = None
+
+
 @app.on_event("startup")
-def _ensure_schema():
+async def _ensure_schema():
     """Pastikan schema lengkap secara idempotent (semua DDL pakai IF NOT EXISTS),
     termasuk tabel baru seperti push_outbox — tanpa destruktif ke data yang ada."""
     c = conn()
     c.executescript(open(os.path.join(BASE, "db", "schema.sql")).read())
+    # Migrasi kolom untuk DB lama (CREATE TABLE IF NOT EXISTS tidak menambah kolom).
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
+    for col, ddl in (("paid_at", "TEXT"), ("process_actor", "TEXT"), ("status_actor", "TEXT")):
+        if col not in cols:
+            c.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
     c.commit()
     c.close()
+    global _auto_task
+    if os.getenv("OSR_AUTO_PROCESS_WORKER", "1") != "0":
+        _auto_task = asyncio.create_task(_auto_process_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_auto_worker():
+    global _auto_task
+    if _auto_task:
+        _auto_task.cancel()
+        try:
+            await _auto_task
+        except BaseException:
+            pass
+        _auto_task = None
 
 
 def q(sql, args=()):
@@ -524,7 +576,13 @@ def orders_page(body: OrdersPage, _=Depends(require_auth)):
 
 
 def apply_stock_update(data):
-    """stock.updated -> kurangi available stok varian (delta = unit terjual)."""
+    """stock.updated -> kurangi available stok varian fisik (delta = unit keluar).
+
+    Bundle ditolak: angka jual bundle adalah kapasitas BOM (MIN floor stok
+    komponen / multiplier), bukan variant_stocks. Tanpa penjagaan ini event
+    stok lama masih bisa mengubah kuota statis bundle — jalur manual yang
+    seharusnya sudah ditutup bersama POST /api/to-be/bundle-quota.
+    """
     sku = data.get("materialCode") or data.get("material_code") or data.get("sku") or data.get("component_sku")
     delta = data.get("delta")
     if delta is None:
@@ -535,9 +593,13 @@ def apply_stock_update(data):
         delta = int(delta)
     except (TypeError, ValueError):
         return {"applied": False, "note": "delta bukan angka"}
-    v = q1("SELECT id, sku, alias FROM product_variants WHERE sku=? OR alias=?", (sku, sku))
+    v = q1("SELECT id, sku, alias, is_bundle FROM product_variants WHERE sku=? OR alias=?", (sku, sku))
     if not v:
         return {"applied": False, "note": f"SKU {sku} tidak ditemukan di product_variants"}
+    if int(v["is_bundle"] or 0) == 1:
+        return {"applied": False, "reason": "quota_manual_disabled", "sku": v["sku"],
+                "variant_id": v["id"],
+                "note": "Kuota statis bundle dinonaktifkan; event stok bundle ditolak tanpa mutasi"}
     c = conn()
     cur = c.cursor()
     for r in cur.execute("SELECT variant_id, warehouse_id, available FROM variant_stocks "
@@ -613,6 +675,297 @@ def apply_order_status(data, event_timestamp=None):
             "previous_status": row["status"], "rows_updated": n}
 
 
+# ============================ Auto-Process (Sprint 3 / Modul B) ============================
+
+# Transisi manual hanya boleh satu langkah maju. `completed` terminal.
+NEXT_STATUS = {
+    "pending": ("paid",),
+    "paid": ("process",),
+    "process": ("picking",),
+    "picking": ("packing",),
+    "packing": ("packed",),
+    "packed": ("ready_to_pickup",),
+    "ready_to_pickup": ("sent",),
+    "sent": ("completed",),
+    "completed": (),
+}
+AUTO_STATUS_ENUM = set(ORDER_STATUS_ALLOWED)
+
+
+def _state_get(key, default=None):
+    row = q1("SELECT value FROM auto_process_state WHERE key=?", (key,))
+    return row["value"] if row else default
+
+
+def _worker_paused():
+    return _state_get("worker_paused", "0") == "1"
+
+
+def _next_picklist_no(cur, order_id, stamp):
+    day = stamp[:10].replace("-", "")
+    base = f"PL-{day}-{int(order_id):06d}"
+    no = base
+    n = 1
+    while cur.execute("SELECT 1 FROM picklists WHERE picklist_no=?", (no,)).fetchone():
+        n += 1
+        no = f"{base}-{n}"
+    return no
+
+
+def _picklist_for_order(cur, order_id):
+    row = cur.execute("SELECT id, picklist_no, status, created_at, created_by, source "
+                      "FROM picklists WHERE order_id=?", (order_id,)).fetchone()
+    if not row:
+        return None
+    items = [dict(r) for r in cur.execute(
+        "SELECT sku, qty FROM picklist_items WHERE picklist_id=? ORDER BY id", (row["id"],))]
+    return {**dict(row), "items": items}
+
+
+def process_order(order_id, source="worker"):
+    """Satu pintu transisi paid -> process + tepat satu picklist (idempoten)."""
+    c = write_conn()
+    try:
+        cur = c.cursor()
+        row = cur.execute(
+            "SELECT id, reference_no, status, paid_at, order_at, created_at, qty, "
+            "picklist_id, picklist_no FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            c.rollback()
+            return {"ok": False, "reason": "not_found", "order_id": order_id}
+        if row["status"] == "process":
+            pl = _picklist_for_order(cur, order_id)
+            c.rollback()
+            return {"ok": True, "idempotent": True, "order_id": order_id,
+                    "reference_no": row["reference_no"], "status": "process",
+                    "process_actor": "SYSTEM", "picklist": pl, "picklist_no": row["picklist_no"]}
+        if row["status"] != "paid":
+            c.rollback()
+            return {"ok": False, "reason": "invalid_transition", "order_id": order_id,
+                    "reference_no": row["reference_no"], "status": row["status"],
+                    "from": row["status"], "to": "process"}
+        item_rows = cur.execute(
+            "SELECT sku, qty FROM order_items WHERE order_id=? ORDER BY id", (order_id,)).fetchall()
+        if not item_rows:
+            c.rollback()
+            return {"ok": False, "reason": "items_missing", "order_id": order_id,
+                    "reference_no": row["reference_no"], "status": row["status"]}
+        stamp = now_iso()
+        paid_at = row["paid_at"] or row["order_at"] or row["created_at"] or stamp
+        picklist_no = _next_picklist_no(cur, order_id, stamp)
+        cur.execute(
+            "INSERT INTO picklists (picklist_no, order_id, reference_no, status, created_at, created_by, source) "
+            "VALUES (?, ?, ?, 'open', ?, 'SYSTEM', ?)",
+            (picklist_no, order_id, row["reference_no"], stamp, source))
+        pid = cur.lastrowid
+        for it in item_rows:
+            cur.execute("INSERT INTO picklist_items (picklist_id, sku, qty) VALUES (?, ?, ?)",
+                        (pid, it["sku"], it["qty"]))
+        cur.execute(
+            "UPDATE orders SET status='process', process_at=?, process_actor='SYSTEM', "
+            "status_actor='SYSTEM', updated_at=?, paid_at=COALESCE(paid_at, ?), "
+            "picklist_id=?, picklist_no=? WHERE id=? AND status='paid'",
+            (stamp, stamp, paid_at, pid, picklist_no, order_id))
+        cur.execute("UPDATE auto_process_alerts SET status='resolved', resolved_at=? "
+                    "WHERE order_id=? AND status='open'", (stamp, order_id))
+        cur.execute(
+            "INSERT INTO audit_log (entity, entity_id, action, actor, from_status, to_status, detail, created_at) "
+            "VALUES ('order', ?, 'auto_process', 'SYSTEM', 'paid', 'process', ?, ?)",
+            (row["reference_no"], json.dumps({"picklist_no": picklist_no, "source": source}),
+             stamp))
+        c.commit()
+        pl = _picklist_for_order(cur, order_id)
+        paid_dt, proc_dt = parse_ts(paid_at), parse_ts(stamp)
+        latency_ms = int((proc_dt - paid_dt).total_seconds() * 1000) if paid_dt and proc_dt else None
+        return {"ok": True, "idempotent": False, "order_id": order_id,
+                "reference_no": row["reference_no"], "status": "process",
+                "process_actor": "SYSTEM", "paid_at": paid_at, "process_at": stamp,
+                "latency_ms": latency_ms, "picklist": pl, "picklist_no": picklist_no}
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def process_pending_paid(limit=50):
+    rows = q("SELECT id FROM orders WHERE status='paid' "
+             "ORDER BY COALESCE(paid_at, order_at, created_at), id LIMIT ?", (limit,))
+    out = [process_order(r["id"], source="worker") for r in rows]
+    return [r for r in out if r.get("ok")]
+
+
+def evaluate_sla_alerts(now=None):
+    """Watchdog SLA 15 menit — berjalan walau processor dijeda."""
+    now = now or datetime.now(timezone.utc)
+    eligible = []
+    for r in q("SELECT id, reference_no, paid_at, status FROM orders WHERE status='paid'"):
+        paid = parse_ts(r["paid_at"] or "")
+        if not paid:
+            continue
+        age = int((now - paid).total_seconds())
+        if age >= 900:
+            eligible.append((r, age))
+    open_rows = q("SELECT order_id FROM auto_process_alerts WHERE status='open'")
+    open_ids = {r["order_id"] for r in open_rows}
+    elig_ids = {r[0]["id"] for r in eligible}
+    to_resolve = open_ids - elig_ids
+    if not eligible and not to_resolve:
+        return {"created": 0, "resolved": 0}
+    created = 0
+    c = write_conn()
+    try:
+        cur = c.cursor()
+        stamp = now_iso()
+        for r, age in eligible:
+            cur.execute(
+                "INSERT INTO auto_process_alerts (order_id, reference_no, paid_at, age_seconds, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'open', ?) ON CONFLICT(order_id) DO NOTHING",
+                (r["id"], r["reference_no"], r["paid_at"], age, stamp))
+            created += cur.rowcount
+        resolved = 0
+        for oid in to_resolve:
+            cur.execute("UPDATE auto_process_alerts SET status='resolved', resolved_at=? "
+                        "WHERE order_id=? AND status='open'", (stamp, oid))
+            resolved += cur.rowcount
+        c.commit()
+        return {"created": created, "resolved": resolved}
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def _log_quota_rejection(actor, payload):
+    c = write_conn()
+    try:
+        cur = c.cursor()
+        cur.execute(
+            "INSERT INTO audit_log (entity, entity_id, action, actor, detail, created_at) "
+            "VALUES ('catalog', ?, 'quota_manual_rejected', ?, ?, ?)",
+            (str(payload.get("sku") or payload.get("reference_no") or "-"),
+             str(actor.get("username") or actor.get("role") or "unknown"),
+             json.dumps(payload, ensure_ascii=False), now_iso()))
+        c.commit()
+        return cur.lastrowid
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+async def _auto_process_loop():
+    while True:
+        try:
+            if not _worker_paused():
+                process_pending_paid(limit=50)
+            evaluate_sla_alerts()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # worker tidak boleh mati karena satu order
+            print(f"[auto-process] error: {exc}", flush=True)
+        await asyncio.sleep(0.2)
+
+
+def _find_order(cur, ident):
+    ident = str(ident)
+    if ident.isdigit():
+        return cur.execute("SELECT * FROM orders WHERE id=?", (int(ident),)).fetchone()
+    return cur.execute("SELECT * FROM orders WHERE reference_no=?", (ident,)).fetchone()
+
+
+@app.post("/v1/open/sales-order/{ident}/process")
+async def manual_process_order(ident: str, actor=Depends(require_write())):
+    c = conn()
+    row = _find_order(c.cursor(), ident)
+    c.close()
+    if not row:
+        return JSONResponse(status_code=404, content=_err_env(404, "Order tidak ditemukan", "Order not found"))
+    result = process_order(row["id"], source="api")
+    if not result.get("ok"):
+        if result.get("reason") == "not_found":
+            return JSONResponse(status_code=404, content=_err_env(404, "Order tidak ditemukan", "Order not found"))
+        return JSONResponse(status_code=409, content=_err_env(
+            409, "Transisi status tidak diizinkan", "Invalid transition", result))
+    return env(result)
+
+
+@app.post("/v1/open/sales-order/{ident}/status")
+async def manual_update_status(ident: str, body: dict = None, actor=Depends(require_write())):
+    body = body if isinstance(body, dict) else {}
+    target = str(body.get("status") or "").strip().lower()
+    if target not in AUTO_STATUS_ENUM:
+        return JSONResponse(status_code=422, content=_err_env(
+            422, "Status di luar whitelist enum", "Status outside whitelist",
+            {"code": "UNKNOWN_ENUM", "status": target, "allowed": sorted(AUTO_STATUS_ENUM)}))
+    c = write_conn()
+    try:
+        cur = c.cursor()
+        row = _find_order(cur, ident)
+        if not row:
+            c.rollback()
+            return JSONResponse(status_code=404, content=_err_env(404, "Order tidak ditemukan", "Order not found"))
+        current = (row["status"] or "").lower()
+        if target not in NEXT_STATUS.get(current, ()):
+            c.rollback()
+            return JSONResponse(status_code=409, content=_err_env(
+                409, "Transisi status tidak diizinkan", "Invalid transition",
+                {"code": "INVALID_TRANSITION", "from": current, "to": target,
+                 "allowed_next": list(NEXT_STATUS.get(current, ()))}))
+        stamp = now_iso()
+        awb_in = str(body.get("awb") or body.get("tracking_no") or "").strip()
+        awb_val = awb_in or (row["awb"] or "")
+        actor_name = str(actor.get("username") or actor.get("role") or "admin")
+        cur.execute("UPDATE orders SET status=?, status_actor=?, updated_at=?, "
+                    "awb=CASE WHEN ?<>'' THEN ? ELSE awb END, "
+                    "sent_at=CASE WHEN ?='sent' THEN COALESCE(NULLIF(sent_at,''), ?) ELSE sent_at END "
+                    "WHERE id=? AND status=?",
+                    (target, actor_name, stamp, awb_in, awb_in, target, stamp, row["id"], current))
+        if cur.rowcount != 1:
+            c.rollback()
+            return JSONResponse(status_code=409, content=_err_env(
+                409, "Transisi status tidak diizinkan", "Invalid transition",
+                {"code": "INVALID_TRANSITION", "from": current, "to": target}))
+        if target == "sent" and not awb_val:
+            _shipment_exception(cur, row["reference_no"], "", "sent", "AWB_MISSING", stamp)
+        cur.execute("INSERT INTO audit_log "
+                    "(entity, entity_id, action, actor, from_status, to_status, detail, created_at) "
+                    "VALUES ('order', ?, 'status_update', ?, ?, ?, ?, ?)",
+                    (row["reference_no"], actor_name, current, target,
+                     json.dumps({"awb": awb_in, "source": "manual"}), stamp))
+        c.commit()
+        return env({"ok": True, "reference_no": row["reference_no"], "from": current,
+                    "to": target, "awb": awb_val or None})
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+@app.post("/api/to-be/bundle-quota")
+async def reject_manual_quota(body: dict = None, request: Request = None, actor=Depends(require_write())):
+    """Kuota manual bundle sudah tidak berlaku — selalu tolak dan audit."""
+    body = body if isinstance(body, dict) else {}
+    payload = {"sku": body.get("sku"), "requested": body.get("quota", body.get("stock")),
+               "reason": "QUOTA_MANUAL_DISABLED"}
+    actor_info = dict(actor or {})
+    if request is not None:
+        hdr = request.headers.get("x-osr-actor")
+        if hdr:
+            actor_info = {"username": hdr, "email": hdr, "role": "ADMIN_KATALOG"}
+    audit_id = _log_quota_rejection(actor_info, payload)
+    return JSONResponse(status_code=422, content=_err_env(
+        422, "Kuota manual bundle dinonaktifkan; stok dihitung dari BOM",
+        "Manual bundle quota is disabled; stock is derived from BOM",
+        {**payload, "audit_id": audit_id}))
+
+
 # ============================ Push Outbound (L3 realtime) ============================
 
 ERP_PUSH_URL = os.getenv("ERP_PUSH_WEBHOOK_URL", "")
@@ -621,7 +974,8 @@ ERP_PUSH_TOKEN = os.getenv("ERP_PUSH_WEBHOOK_TOKEN", "")
 
 
 def _sign_payload(raw_body: str) -> str:
-    return hmac.new(ERP_PUSH_SECRET.encode(), raw_body.encode(), hashlib.sha256).hexdigest()
+    digest = hmac.new(ERP_PUSH_SECRET.encode(), raw_body.encode(), hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
 
 
 def _enqueue_push(event_id: str, event: str, data: dict):
@@ -766,6 +1120,8 @@ async def webhook_wms(body: dict = None, actor=Depends(require_write())):
     push = _enqueue_push(event_id, event, data) if effect.get("applied") else None
 
     reason = effect.get("reason")
+    if reason == "quota_manual_disabled":
+        return JSONResponse(status_code=422, content=_err_env(422, "Kuota manual bundle dinonaktifkan; pakai BOM", "Bundle manual quota disabled; use BOM", effect))
     if reason == "invalid_status":
         return JSONResponse(status_code=422, content=_err_env(422, "Status di luar whitelist enum", "Status outside whitelist", effect))
     if reason == "out_of_order":
@@ -820,6 +1176,10 @@ async def reconcile_orders(actor=Depends(require_write())):
     Exception bersifat idempoten: `first_seen` dipertahankan, `last_seen`
     diperbarui, dan baris yang sudah tidak mandek dibersihkan tiap kali sapu.
     """
+    # Sprint 3 (Auto-Process): reconcile juga menyapu order `paid` dengan
+    # processor yang sama, termasuk saat worker auto-process dimatikan.
+    # Panggilan kedua tidak mengubah apa pun.
+    auto_processed = len(process_pending_paid(limit=500))
     c = conn()
     cur = c.cursor()
     now = datetime.now(timezone.utc)
@@ -829,24 +1189,27 @@ async def reconcile_orders(actor=Depends(require_write())):
         "UPDATE orders SET sent_at = COALESCE(NULLIF(sent_at,''), updated_at) "
         "WHERE status IN ('sent','completed') AND (sent_at IS NULL OR sent_at='')").rowcount
 
-    cur.execute("CREATE TABLE IF NOT EXISTS order_exceptions ("
-                "reference_no TEXT PRIMARY KEY, status TEXT, order_at TEXT, age_days REAL,"
-                "reason TEXT, first_seen TEXT, last_seen TEXT)")
     rows = cur.execute(
         "SELECT reference_no, status, order_at FROM orders "
-        f"WHERE status IN ({','.join('?' * len(OPEN_STATUSES))}) "
-        "AND (sent_at IS NULL OR sent_at='')", OPEN_STATUSES).fetchall()
+        f"WHERE (status IN ({','.join('?' * len(OPEN_STATUSES))}) "
+        "OR status='sent') "
+        "AND (status='sent' OR sent_at IS NULL OR sent_at='')", OPEN_STATUSES).fetchall()
 
     marked = 0
     for r in rows:
         age = _age_days(r["order_at"], now)
         if age is None or age <= SLA_DAYS:
             continue
+        # Order yang sudah `sent` punya sent_at; yang tertunda adalah waktu
+        # sejak pengiriman. Order pra-sent tidak punya sent_at sehingga memakai
+        # kode alasan yang berbeda agar kedua kondisi tidak tercampur.
+        reason = REASON_STALLED_SENT if r["status"] == "sent" else REASON_STALLED
         cur.execute(
             "INSERT INTO order_exceptions (reference_no, status, order_at, age_days, reason, first_seen, last_seen) "
             "VALUES (?,?,?,?,?,?,?) ON CONFLICT(reference_no) DO UPDATE SET "
-            "status=excluded.status, order_at=excluded.order_at, age_days=excluded.age_days, last_seen=excluded.last_seen",
-            (r["reference_no"], r["status"], r["order_at"], round(age, 1), REASON_STALLED, stamp, stamp))
+            "status=excluded.status, order_at=excluded.order_at, age_days=excluded.age_days, "
+            "reason=excluded.reason, last_seen=excluded.last_seen",
+            (r["reference_no"], r["status"], r["order_at"], round(age, 1), reason, stamp, stamp))
         marked += 1
 
     cur.execute("DELETE FROM order_exceptions WHERE last_seen <> ?", (stamp,))
@@ -855,6 +1218,7 @@ async def reconcile_orders(actor=Depends(require_write())):
     c.close()
     return env({"applied": True, "sent_at_filled": filled, "open_without_sent_at": len(rows),
                 "stalled_marked": marked, "exceptions_open": open_exc,
+                "auto_processed": auto_processed,
                 "sla_days": SLA_DAYS, "generated_at": stamp})
 
 
@@ -868,16 +1232,17 @@ async def track_sync(body: dict = None, _=Depends(require_write())):
     rekonsiliasi (bukan tanggal kirim nyata), ditandai resi SIM3PL + tabel audit.
     """
     body = body if isinstance(body, dict) else {}
-    c = conn()
-    cur = c.cursor()
-    cur.execute("CREATE TABLE IF NOT EXISTS shipment_simulations ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, reference_no TEXT, "
-                "status_before TEXT, tracking_no TEXT, sent_at TEXT, created_at TEXT)")
-    cur.execute("CREATE TABLE IF NOT EXISTS order_exceptions ("
-                "reference_no TEXT PRIMARY KEY, status TEXT, order_at TEXT, age_days REAL,"
-                "reason TEXT, first_seen TEXT, last_seen TEXT)")
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    update_list = body.get("updates")
+    if update_list is None and ("order_ref" in body or "awb" in body or "status" in body):
+        update_list = [body]
+    if isinstance(update_list, list):
+        return _track_sync_updates(update_list, stamp)
+
+    # Mode lama (tanpa `updates`): sapu order terbuka mandek > SLA menjadi `sent`.
+    c = conn()
+    cur = c.cursor()
     rows = cur.execute(
         f"SELECT reference_no, status, order_at FROM orders "
         f"WHERE status IN ({','.join('?' * len(OPEN_STATUSES))}) "
@@ -905,6 +1270,205 @@ async def track_sync(body: dict = None, _=Depends(require_write())):
                 "remaining_open_without_sent_at": remaining, "sla_days": SLA_DAYS,
                 "orders": resolved, "generated_at": stamp,
                 "note": "Simulasi TO-BE (bukan kiriman nyata); sent_at = waktu rekonsiliasi"})
+
+
+TRACK_3PL_MAP = {
+    "sent": "sent", "in_transit": "sent", "picked_up": "sent",
+    "out_for_delivery": "sent", "delivered": "completed",
+    "returned": "returned", "cancelled": "cancelled",
+}
+TRACK_FORWARD = ("paid", "process", "picking", "packing", "packed",
+                 "ready_to_pickup", "sent", "completed")
+TRACK_TERMINAL = ("completed", "cancelled", "returned")
+
+
+def _shipment_exception(cur, ref, awb, raw_status, reason, stamp):
+    """Catat exception + alert bila belum ada baris open yang sama persis."""
+    row = cur.execute(
+        "SELECT id FROM shipment_exceptions WHERE reference_no=? AND reason=? "
+        "AND COALESCE(awb,'')=? AND status='open'", (ref, reason, awb or "")).fetchone()
+    if row:
+        return False, False
+    cur.execute("INSERT INTO shipment_exceptions "
+                "(reference_no, awb, raw_status, reason, status, created_at) "
+                "VALUES (?,?,?,?,'open',?)", (ref, awb or None, raw_status, reason, stamp))
+    cur.execute("INSERT INTO shipment_alerts (reference_no, awb, reason, status, created_at) "
+                "VALUES (?,?,?,'open',?)", (ref, awb or None, reason, stamp))
+    return True, True
+
+
+def _track_sync_updates(updates, stamp):
+    """Sinkronisasi resi 3PL versi eksplisit: {order_ref, awb, status, event_at?}."""
+    c = write_conn()
+    results, exc_n, alert_n, applied_n = [], 0, 0, 0
+    try:
+        cur = c.cursor()
+        for up in updates:
+            up = up if isinstance(up, dict) else {}
+            ref = str(up.get("order_ref") or up.get("reference_no") or "").strip()
+            awb = str(up.get("awb") or up.get("tracking_no") or "").strip()
+            raw = str(up.get("status") or "").strip().lower()
+            row = cur.execute("SELECT * FROM orders WHERE reference_no=?", (ref,)).fetchone()
+            if not row:
+                results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 404,
+                                "ok": False, "reason": "ORDER_NOT_FOUND", "applied": False})
+                continue
+            current = (row["status"] or "").lower()
+            mapped = TRACK_3PL_MAP.get(raw)
+
+            # Status asing -> exception + alert, order TIDAK berubah.
+            if not mapped:
+                made_exc, made_alert = _shipment_exception(
+                    cur, ref, awb, raw, "UNKNOWN_3PL_STATUS", stamp)
+                exc_n += int(made_exc); alert_n += int(made_alert)
+                results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 422,
+                                "ok": False, "reason": "UNKNOWN_3PL_STATUS",
+                                "exception": made_exc, "alert": made_alert,
+                                "applied": False, "order_status": current})
+                continue
+
+            if not awb:
+                made_exc, made_alert = _shipment_exception(
+                    cur, ref, "", raw, "AWB_MISSING", stamp)
+                exc_n += int(made_exc); alert_n += int(made_alert)
+                results.append({"order_ref": ref, "awb": "", "status": raw, "http": 422,
+                                "ok": False, "reason": "AWB_MISSING",
+                                "exception": made_exc, "alert": made_alert,
+                                "applied": False, "order_status": current})
+                continue
+
+            # Mismatch pasangan ref<->AWB: AWB milik order lain atau order sudah
+            # terikat ke resi lain. Tidak ada order yang diubah.
+            owner = cur.execute(
+                "SELECT reference_no FROM orders WHERE awb=? AND reference_no<>?",
+                (awb, ref)).fetchone()
+            bound = (row["awb"] or "").strip()
+            if owner or (bound and bound != awb):
+                made_exc, made_alert = _shipment_exception(
+                    cur, ref, awb, raw, "AWB_MISMATCH", stamp)
+                exc_n += int(made_exc); alert_n += int(made_alert)
+                results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 409,
+                                "ok": False, "reason": "AWB_MISMATCH",
+                                "exception": made_exc, "alert": made_alert,
+                                "applied": False, "order_status": current})
+                continue
+
+            # Regresi status: event lama (mis. in_transit) pada order terminal.
+            if current in TRACK_TERMINAL:
+                if raw == "delivered" and current == "completed":
+                    results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 200,
+                                    "ok": True, "idempotent": True, "applied": False,
+                                    "order_status": current})
+                    continue
+                results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 409,
+                                "ok": False, "reason": "STATUS_REGRESSION",
+                                "applied": False, "order_status": current})
+                continue
+            if mapped in TRACK_FORWARD and current in TRACK_FORWARD:
+                if TRACK_FORWARD.index(mapped) < TRACK_FORWARD.index(current):
+                    results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 409,
+                                    "ok": False, "reason": "STATUS_REGRESSION",
+                                    "applied": False, "order_status": current})
+                    continue
+
+            if mapped == current and mapped in ("sent", "completed"):
+                # Idempotent: resi sama, status sama -> tidak ada mutasi/audit ganda.
+                # Pengecualian: order `sent` yang belum punya AWB boleh dilengkapi
+                # resinya tanpa membuat transisi/audit baru.
+                if current == "sent" and not (row["awb"] or "").strip():
+                    cur.execute("UPDATE orders SET awb=?, updated_at=? WHERE reference_no=?",
+                                (awb, stamp, ref))
+                    cur.execute("UPDATE shipment_exceptions SET status='resolved', resolved_at=? "
+                                "WHERE reference_no=? AND status='open' AND reason='AWB_MISSING'",
+                                (stamp, ref))
+                    cur.execute("UPDATE shipment_alerts SET status='resolved', resolved_at=? "
+                                "WHERE reference_no=? AND status='open' AND reason='AWB_MISSING'",
+                                (stamp, ref))
+                cur.execute("INSERT INTO shipment_tracking "
+                            "(reference_no, awb, status, raw_status, last_event_at, updated_at) "
+                            "VALUES (?,?,?,?,?,?) ON CONFLICT(reference_no) DO UPDATE SET "
+                            "awb=excluded.awb, status=excluded.status, raw_status=excluded.raw_status, "
+                            "last_event_at=excluded.last_event_at, updated_at=excluded.updated_at",
+                            (ref, awb, mapped, raw, up.get("event_at") or stamp, stamp))
+                results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 200,
+                                "ok": True, "idempotent": True, "applied": False,
+                                "order_status": current})
+                continue
+
+            sent_at = row["sent_at"]
+            if mapped in ("sent", "completed") and not sent_at:
+                sent_at = stamp
+            cur.execute("UPDATE orders SET status=?, awb=?, sent_at=?, status_actor='SYSTEM', "
+                        "updated_at=? WHERE reference_no=?",
+                        (mapped, awb, sent_at, stamp, ref))
+            cur.execute("INSERT INTO shipment_simulations "
+                        "(reference_no, status_before, tracking_no, sent_at, created_at) "
+                        "VALUES (?,?,?,?,?)", (ref, current, awb, sent_at or stamp, stamp))
+            cur.execute("INSERT INTO shipment_tracking "
+                        "(reference_no, awb, status, raw_status, last_event_at, delivered_at, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?) ON CONFLICT(reference_no) DO UPDATE SET "
+                        "awb=excluded.awb, status=excluded.status, raw_status=excluded.raw_status, "
+                        "last_event_at=excluded.last_event_at, "
+                        "delivered_at=COALESCE(shipment_tracking.delivered_at, excluded.delivered_at), "
+                        "updated_at=excluded.updated_at",
+                        (ref, awb, mapped, raw, up.get("event_at") or stamp,
+                         stamp if mapped == "completed" else None, stamp))
+            cur.execute("INSERT INTO audit_log "
+                        "(entity, entity_id, action, actor, from_status, to_status, detail, created_at) "
+                        "VALUES ('order', ?, 'track_sync', 'SYSTEM', ?, ?, ?, ?)",
+                        (ref, current, mapped,
+                         json.dumps({"raw_status": raw, "awb": awb}), stamp))
+            if mapped == "completed":
+                cur.execute("UPDATE shipment_exceptions SET status='resolved', resolved_at=? "
+                            "WHERE reference_no=? AND status='open' AND reason='AWB_MISSING'",
+                            (stamp, ref))
+                cur.execute("UPDATE shipment_alerts SET status='resolved', resolved_at=? "
+                            "WHERE reference_no=? AND status='open' AND reason='AWB_MISSING'",
+                            (stamp, ref))
+                cur.execute("DELETE FROM order_exceptions WHERE reference_no=?", (ref,))
+            applied_n += 1
+            results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 200,
+                            "ok": True, "idempotent": False, "applied": True,
+                            "from": current, "to": mapped, "order_status": mapped})
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+    payload = {"applied": applied_n > 0, "mode": "updates", "processed": len(results),
+               "applied_count": applied_n, "exceptions_created": exc_n,
+               "alerts_created": alert_n, "results": results, "generated_at": stamp}
+    if len(results) == 1 and results[0]["http"] >= 400:
+        r0 = results[0]
+        return JSONResponse(status_code=r0["http"], content={
+            "code": r0["http"],
+            "msg": {"id": r0.get("reason", "Track sync ditolak"),
+                    "en": r0.get("reason", "Track sync rejected")},
+            "data": payload})
+    return env(payload)
+
+
+@app.get("/api/to-be/shipment-exceptions")
+def shipment_exceptions_list(limit: int = 100, ref: str = ""):
+    """Exception & alert sinkronisasi 3PL (status asing, AWB hilang/mismatch)."""
+    limit = max(1, min(limit, 500))
+    args, where = [], ""
+    if ref:
+        where = " WHERE reference_no=?"
+        args.append(ref)
+    exc = [dict(r) for r in q(
+        "SELECT id, reference_no, awb, raw_status, reason, status, created_at, resolved_at "
+        f"FROM shipment_exceptions{where} ORDER BY id DESC LIMIT ?", (*args, limit))]
+    alerts = [dict(r) for r in q(
+        "SELECT id, reference_no, awb, reason, status, created_at, resolved_at "
+        f"FROM shipment_alerts{where} ORDER BY id DESC LIMIT ?", (*args, limit))]
+    tracking = [dict(r) for r in q(
+        "SELECT reference_no, awb, status, raw_status, last_event_at, delivered_at, updated_at "
+        f"FROM shipment_tracking{where} ORDER BY updated_at DESC LIMIT ?", (*args, limit))]
+    return env({"exceptions": exc, "alerts": alerts, "tracking": tracking},
+               {"exceptions": len(exc), "alerts": len(alerts)})
 
 
 @app.get("/api/to-be/order-exceptions")
@@ -960,9 +1524,9 @@ def _resolve_check_deduct_stock(cur, items):
        sendiri pada 5.041/5.104 baris BOM, sehingga versi lama memotong kuota
        bundle dan TIDAK pernah memotong komponennya: stok komponen membeku,
        kapasitas BOM menyimpang dari stok nyata.
-    2. Kuota AS-IS bundle ikut dipotong tiap penjualan (dulu hanya komponen),
-       dan karena kuota + komponen sama-sama dicek, jumlah yang lolos otomatis
-       = min(kuota, kapasitas BOM) — tidak bisa oversell.
+    2. Kuota AS-IS bundle TIDAK lagi dicek/dipotong. Angka jual bundle adalah
+       kapasitas BOM murni; yang dipotong hanya stok komponen. Bundle tanpa BOM
+       ditolak (fail closed), tidak pernah fallback ke kuota statis.
     """
     need = {}      # variant_id -> qty
     detail = []
@@ -979,19 +1543,22 @@ def _resolve_check_deduct_stock(cur, items):
                         (sku, sku, sku)).fetchone()
         if not v:
             return False, {"error": "SKU tidak ditemukan", "sku": sku}
-        need[v["id"]] = need.get(v["id"], 0) + qty
         bom = _canonical_bom(cur, v["id"]) if v["is_bundle"] else []
         if v["is_bundle"] and not bom:
-            detail.append({"sku": sku, "variant_id": v["id"], "qty": qty,
-                           "bundle": True, "components": [], "note": "bundle tanpa BOM"})
-            continue
+            return False, {"error": "BOM tidak tersedia untuk bundle",
+                           "sku": v["sku"], "variant_id": v["id"], "reason": "bom_missing"}
+        if not v["is_bundle"]:
+            need[v["id"]] = need.get(v["id"], 0) + qty
         for c in bom:
             cid = c["component_id"]
             if not cid:
                 return False, {"error": "Baris BOM tanpa product_id", "sku": v["sku"]}
             if cid == v["id"]:      # komponen menunjuk dirinya sendiri: jangan dobel
                 continue
-            need[cid] = need.get(cid, 0) + qty * c["multiplier_qty"]
+            mult = int(c["multiplier_qty"] or 1)
+            if mult <= 0:
+                return False, {"error": "multiplier_qty BOM invalid", "sku": v["sku"]}
+            need[cid] = need.get(cid, 0) + qty * mult
         detail.append({"sku": sku, "variant_id": v["id"], "qty": qty,
                        "bundle": bool(v["is_bundle"]),
                        "components": [{"component_sku": c["component_sku"],
@@ -1073,8 +1640,9 @@ async def webhook_purchase_order(body: dict = None, actor=Depends(require_write(
     status = body.get("status") or "paid"
     chan_name = body.get("channel") or "WEBSTORE"
 
-    c = conn()
+    c = write_conn()
     cur = c.cursor()
+    stamp = now_iso()
     try:
         chan_id = body.get("channel_id")
         if chan_id is None:
@@ -1100,13 +1668,21 @@ async def webhook_purchase_order(body: dict = None, actor=Depends(require_write(
 
         shipping_fee = int(body.get("shipping_fee") or 0)
         courier = body.get("courier") or None
+        paid_at = stamp if status == "paid" else None
         cur.execute(
             "INSERT INTO orders (reference_no, order_at, created_at, channel_name, channel_id, "
             "customer_name, customer_phone, customer_email, qty, amount, shipping_fee, courier, product_summary, status, "
-            "is_cod, is_fake_order) VALUES (?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
-            (ref, chan_name, chan_id, body.get("customer_name") or "", body.get("customer_phone") or "",
-             body.get("customer_email") or "", qty, int(amount or 0), shipping_fee, courier, product_summary, status))
+            "is_cod, is_fake_order, updated_at, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+            (ref, stamp, stamp, chan_name, chan_id, body.get("customer_name") or "", body.get("customer_phone") or "",
+             body.get("customer_email") or "", qty, int(amount or 0), shipping_fee, courier, product_summary, status,
+             stamp, paid_at))
         oid = cur.lastrowid
+        for it in items:
+            cur.execute(
+                "INSERT INTO order_items (order_id, order_ref, sku, qty, price, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (oid, ref, str(it.get("sku") or "").strip(), int(it["qty"]),
+                 int(it.get("price") or it.get("sell_price") or 0), stamp))
         cur.execute("INSERT INTO webhook_events (event_id, event, payload, applied, effect) VALUES (?,?,?,?,?)",
                     (body.get("event_id") or f"evt-po-{int(time.time() * 1000)}", "purchase-order.created",
                      json.dumps(body, ensure_ascii=False), 1,
@@ -1187,9 +1763,9 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
     dengan /api/webhooks/stock-index (variant_stocks, SUM per varian), dan SKU
     komponen dilaporkan kanonik dari product_variants.sku (bukan string BOM warisan).
 
-    B-20 — kuota AS-IS tidak lagi buta penjualan: `sellable` = min(kuota, kapasitas
-    BOM) adalah angka yang boleh dijual dan yang dipakai validasi order, sehingga
-    kuota statis tidak bisa lagi menjual melebihi komponen yang ada.
+    TO-BE — kuota statis tidak lagi menjadi angka jual. `sellable` = kapasitas
+    BOM murni (min stok komponen / multiplier); kuota AS-IS hanya diagnostik.
+    Bundle tanpa baris BOM = 0 (fail closed), bukan fallback ke kuota statis.
     """
     stocks, comps, bundles = _load_bundle_bom()
     out = []
@@ -1197,8 +1773,8 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
         bom = comps.get(bid, [])
         as_is = stocks.get(bid, 0)
         cap = _bundle_capacity(stocks, bom)
-        if cap is None:            # bundle tanpa baris BOM: kuota sendiri = kapasitas
-            cap = as_is
+        if cap is None:            # bundle tanpa BOM: fail closed
+            cap = 0
         detail = [{"component_id": c["component_id"],
                    "component_sku": c["component_sku"],
                    "multiplier": c["multiplier_qty"],
@@ -1207,8 +1783,9 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
                   for c in bom]
         out.append({"sku": bsku, "is_bundle": True,
                     "stock_as_is": as_is, "stock_to_be": cap,
-                    "sellable": min(as_is, cap),
+                    "sellable": cap,
                     "phantom": as_is - cap,
+                    "quota_manual_enabled": False,
                     "bom_rows": len(bom), "components": detail})
     out.sort(key=lambda x: abs(x["phantom"]), reverse=True)
     if sku:
