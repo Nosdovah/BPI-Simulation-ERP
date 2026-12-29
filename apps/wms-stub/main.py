@@ -692,6 +692,7 @@ ORDER_STATUS_ALLOWED = ("paid", "process", "picking", "packing", "packed",
 # alur maju lifecycle order (untuk deteksi regresi status)
 ORDER_FLOW = ["pending", "paid", "process", "picking", "packing", "packed",
               "ready_to_pickup", "sent", "completed"]
+ORDER_TERMINAL = ("completed", "cancelled", "returned")
 
 
 def apply_order_status(data, event_timestamp=None):
@@ -703,8 +704,8 @@ def apply_order_status(data, event_timestamp=None):
     if not ref or not status:
         return {"applied": False, "reason": "missing_fields", "note": "field wajib: ref/reference_no + status"}
     if status not in ORDER_STATUS_ALLOWED:
-        return {"applied": False, "reason": "invalid_status", "status": status,
-                "allowed": list(ORDER_STATUS_ALLOWED),
+        return {"applied": False, "reason": "UNKNOWN_ENUM", "code": "UNKNOWN_ENUM",
+                "status": status, "allowed": list(ORDER_STATUS_ALLOWED),
                 "note": f"status {status!r} di luar whitelist enum"}
     c = conn()
     cur = c.cursor()
@@ -712,12 +713,22 @@ def apply_order_status(data, event_timestamp=None):
     if not row:
         c.close()
         return {"applied": False, "reason": "not_found", "note": f"order {ref} tidak ditemukan"}
-    if event_timestamp and row["updated_at"] and event_timestamp < row["updated_at"]:
-        c.close()
-        return {"applied": False, "reason": "out_of_order", "ref": ref,
-                "event_timestamp": event_timestamp, "last_updated_at": row["updated_at"],
-                "note": "event lebih tua dari status terakhir (out-of-order)"}
     prev_status = (row["status"] or "").lower()
+    # Imutabilitas status terminal: tidak ada transisi keluar, bahkan dengan
+    # event bertimestamp lebih baru. Cek ini didahulukan dari out_of_order
+    # supaya semua upaya keluar dari terminal konsisten 409 status_regression.
+    if prev_status in ORDER_TERMINAL and status != prev_status:
+        c.close()
+        return {"applied": False, "reason": "status_regression", "ref": ref,
+                "from": row["status"], "to": status,
+                "note": f"status terminal {row['status']} tidak dapat diubah ke {status}"}
+    if event_timestamp and row["updated_at"]:
+        ev_dt, row_dt = parse_ts(event_timestamp), parse_ts(row["updated_at"])
+        if ev_dt and row_dt and ev_dt < row_dt:
+            c.close()
+            return {"applied": False, "reason": "out_of_order", "ref": ref,
+                    "event_timestamp": event_timestamp, "last_updated_at": row["updated_at"],
+                    "note": "event lebih tua dari status terakhir (out-of-order)"}
     if status in ORDER_FLOW and prev_status in ORDER_FLOW:
         if ORDER_FLOW.index(status) < ORDER_FLOW.index(prev_status):
             c.close()
@@ -980,6 +991,12 @@ async def manual_update_status(ident: str, body: dict = None, actor=Depends(requ
             c.rollback()
             return JSONResponse(status_code=404, content=_err_env(404, "Order tidak ditemukan", "Order not found"))
         current = (row["status"] or "").lower()
+        if current in ORDER_TERMINAL and target != current:
+            c.rollback()
+            return JSONResponse(status_code=409, content=_err_env(
+                409, "Status terminal tidak dapat diubah", "Terminal status is immutable",
+                {"code": "status_regression", "reason": "status_regression",
+                 "from": current, "to": target}))
         if target not in NEXT_STATUS.get(current, ()):
             c.rollback()
             return JSONResponse(status_code=409, content=_err_env(
@@ -1047,10 +1064,66 @@ def _sign_payload(raw_body: str) -> str:
     return f"sha256={digest}"
 
 
-def _enqueue_push(event_id: str, event: str, data: dict):
+def _utc_z(value=None):
+    dt = parse_ts(value) if value else None
+    if not dt:
+        dt = datetime.now(timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _webhook_data(body):
+    """Ambil payload `data` lama, atau susun dari field kanonik v1.1 top-level."""
+    raw = body.get("data")
+    if isinstance(raw, dict) and raw:
+        return raw
+    if body.get("event") in ("stock.updated", "inventory.updated"):
+        return {k: body.get(k) for k in ("sku", "materialCode", "material_code",
+                                        "delta", "warehouse_id", "reason") if body.get(k) is not None}
+    courier = body.get("courier") if isinstance(body.get("courier"), dict) else {}
+    return {
+        "ref": body.get("ref") or body.get("reference_no") or body.get("order_ref"),
+        "status": body.get("status") or body.get("current_status") or body.get("to_status"),
+        "previous_status": body.get("previous_status"),
+        "wms_order_id": body.get("wms_order_id"),
+        "order_id": body.get("order_id"),
+        "channel": body.get("channel"),
+        "courier": courier,
+        "tracking_no": (body.get("tracking_no") or body.get("tracking_number")
+                        or body.get("awb") or courier.get("tracking_no")
+                        or courier.get("awb")),
+        "updated_by": body.get("updated_by"),
+        "updated_at": body.get("timestamp") or body.get("updated_at"),
+    }
+
+
+def _enqueue_push(event_id: str, event: str, data: dict, event_timestamp=None,
+                  previous_status=None):
     """L3: kirim webhook outbound (HMAC) ke webstore + catat di push_outbox (best-effort)."""
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = {"event": event, "event_id": event_id, "timestamp": ts, "data": data}
+    now_z = _utc_z()
+    is_order = event in ("order.status_changed", "order.status_updated", "order.updated")
+    if is_order:
+        courier = data.get("courier") if isinstance(data.get("courier"), dict) else {}
+        ts = _utc_z(event_timestamp or data.get("updated_at"))
+        payload = {
+            "event_id": event_id,
+            "event": "order.status_updated",
+            "timestamp": ts,
+            "delivery_timestamp": now_z,
+            "order_ref": data.get("ref") or data.get("reference_no") or data.get("order_ref"),
+            "wms_order_id": data.get("wms_order_id") or data.get("order_id"),
+            "channel": data.get("channel") or "webstore",
+            "previous_status": previous_status or data.get("previous_status"),
+            "current_status": (data.get("status") or data.get("current_status")
+                               or data.get("to_status")),
+            "courier": courier or {"tracking_no": data.get("tracking_no")
+                                   or data.get("tracking_number") or data.get("awb"),
+                                   "awb": data.get("awb") or data.get("tracking_no")},
+            "updated_by": data.get("updated_by") or "erp",
+            "data": data,
+        }
+    else:
+        payload = {"event": event, "event_id": event_id, "timestamp": now_z,
+                   "delivery_timestamp": now_z, "data": data}
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     sig = _sign_payload(raw)
     if not ERP_PUSH_URL:
@@ -1066,18 +1139,30 @@ def _enqueue_push(event_id: str, event: str, data: dict):
                    "X-Perpack-Signature": sig,
                    "X-OSR-Signature": sig,
                    "X-Perpack-Event-Id": event_id,
-                   "X-Perpack-Event": event,
-                   "X-Perpack-Timestamp": ts}
+                   "X-Perpack-Event": payload["event"],
+                   "X-Perpack-Timestamp": now_z}
         if ERP_PUSH_TOKEN:
             headers["Authorization"] = f"Bearer {ERP_PUSH_TOKEN}"
         r = httpx.post(ERP_PUSH_URL, content=raw.encode(), headers=headers, timeout=3.0)
-        status = "sent" if r.status_code < 300 else "failed"
-        note = f"HTTP {r.status_code}"
+        r_applied = None
+        try:
+            rj = r.json()
+            if isinstance(rj, dict) and "applied" in rj:
+                r_applied = rj.get("applied")
+        except Exception:
+            pass
+        ok = r.status_code < 300
+        if is_order and ok and r_applied is False:
+            status = "failed"
+            note = f"HTTP {r.status_code} applied=false"
+        else:
+            status = "sent" if ok else "failed"
+            note = f"HTTP {r.status_code}" + (" applied=true" if r_applied is True else "")
         attempts = 1
     except Exception as e:
         status, note, attempts = "failed", str(e), 0
     c.execute("INSERT INTO push_outbox (event_id, event, payload, status, attempts, note) VALUES (?,?,?,?,?,?)",
-              (event_id, event, raw, status, attempts, note))
+              (event_id, payload["event"], raw, status, attempts, note))
     c.commit()
     c.close()
     return {"pushed": status == "sent", "status": status, "note": note, "signature": sig[:16] + "…"}
@@ -1153,7 +1238,7 @@ def push_outbox_replay(body: dict = None, _=Depends(require_write())):
 async def webhook_wms(body: dict = None, actor=Depends(require_write())):
     body = body if isinstance(body, dict) else {}
     event = body.get("event", "")
-    data = body.get("data") or {}
+    data = _webhook_data(body)
     event_id = body.get("event_id") or f"evt-{int(time.time() * 1000)}"
     # Audit pemanggil (29 Des 2026): tidak ada pemanggil sah yang memakai
     # payload kosong `{}` sebagai ping; health check memakai GET /healthz.
@@ -1167,6 +1252,22 @@ async def webhook_wms(body: dict = None, actor=Depends(require_write())):
             "Payload kosong atau event tidak sah; sertakan event yang dikenali",
             "Empty payload or unknown event; include a valid event",
             {"applied": False, "reason": "NO_STATUS_ATTR", "event": event}))
+    # TC-WH-04: delivery_timestamp harus segar (<= 6 menit). event.timestamp
+    # boleh lebih tua (retry/replay) selama delivery masih segar.
+    delivery = body.get("delivery_timestamp")
+    if delivery is not None:
+        delivery_dt = parse_ts(delivery)
+        if not delivery_dt:
+            return JSONResponse(status_code=422, content=_err_env(
+                422, "delivery_timestamp tidak valid", "Invalid delivery_timestamp",
+                {"applied": False, "reason": "INVALID_DELIVERY_TIMESTAMP",
+                 "code": "INVALID_DELIVERY_TIMESTAMP"}))
+        age = (datetime.now(timezone.utc) - delivery_dt).total_seconds()
+        if age > 6 * 60:
+            return JSONResponse(status_code=409, content=_err_env(
+                409, "delivery_timestamp kedaluwarsa (> 6 menit)", "Stale delivery_timestamp",
+                {"applied": False, "reason": "STALE_DELIVERY", "code": "STALE_DELIVERY",
+                 "age_seconds": int(age)}))
     # idempotence: event_id sudah pernah diproses -> jangan mutasi ulang (cegah dobel potong)
     c = conn()
     dup = c.execute("SELECT effect FROM webhook_events WHERE event_id=?", (event_id,)).fetchone()
@@ -1198,12 +1299,13 @@ async def webhook_wms(body: dict = None, actor=Depends(require_write())):
     c.close()
 
     # L3: push outbound bila ada mutasi yang benar-benar diterapkan
-    push = _enqueue_push(event_id, event, data) if effect.get("applied") else None
+    push = _enqueue_push(event_id, event, data, event_timestamp=ts,
+                         previous_status=effect.get("previous_status")) if effect.get("applied") else None
 
     reason = effect.get("reason")
     if reason == "quota_manual_disabled":
         return JSONResponse(status_code=422, content=_err_env(422, "Kuota manual bundle dinonaktifkan; pakai BOM", "Bundle manual quota disabled; use BOM", effect))
-    if reason == "invalid_status":
+    if reason in ("UNKNOWN_ENUM", "invalid_status"):
         return JSONResponse(status_code=422, content=_err_env(422, "Status di luar whitelist enum", "Status outside whitelist", effect))
     if reason == "out_of_order":
         return JSONResponse(status_code=409, content=_err_env(409, "Event out-of-order (lebih tua)", "Out-of-order event", effect))
@@ -1439,19 +1541,21 @@ def _track_sync_updates(updates, stamp):
 
             # Regresi status: event lama (mis. in_transit) pada order terminal.
             if current in TRACK_TERMINAL:
-                if raw == "delivered" and current == "completed":
+                if mapped == current:
                     results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 200,
                                     "ok": True, "idempotent": True, "applied": False,
                                     "order_status": current})
                     continue
                 results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 409,
-                                "ok": False, "reason": "STATUS_REGRESSION",
+                                "ok": False, "reason": "status_regression",
+                                "code": "status_regression",
                                 "applied": False, "order_status": current})
                 continue
             if mapped in TRACK_FORWARD and current in TRACK_FORWARD:
                 if TRACK_FORWARD.index(mapped) < TRACK_FORWARD.index(current):
                     results.append({"order_ref": ref, "awb": awb, "status": raw, "http": 409,
-                                    "ok": False, "reason": "STATUS_REGRESSION",
+                                    "ok": False, "reason": "status_regression",
+                                    "code": "status_regression",
                                     "applied": False, "order_status": current})
                     continue
 
