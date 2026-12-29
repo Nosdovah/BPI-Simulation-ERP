@@ -140,12 +140,18 @@ def _verify_hmac(raw_body: bytes, signature: str | None) -> bool:
     """
     if not signature:
         return False
+    sig = signature.strip()
+    # Kontrak: hanya `sha256=<hex>` huruf kecil, 64 karakter. Hex polos tanpa
+    # prefiks, prefiks rusak, atau huruf besar semuanya ditolak 401.
+    if not sig.startswith("sha256="):
+        return False
+    provided = sig[7:]
+    if len(provided) != 64 or any(ch not in "0123456789abcdef" for ch in provided):
+        return False
     candidates = [s for s in (os.getenv("ERP_WEBHOOK_SECRET", ""),
                               os.getenv("ERP_PUSH_WEBHOOK_SECRET", "")) if s]
     if not candidates:
         return False
-    provided = signature[7:] if signature.startswith("sha256=") else signature
-    provided = provided.strip()
     for secret in candidates:
         expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
         if hmac.compare_digest(provided, expected):
@@ -280,6 +286,28 @@ def auth_login(body: dict = None):
         raise HTTPException(401, detail=_auth_err(401, "Username atau password salah", "Invalid credentials"))
     token = _issue_token(u["id"])
     return env({"token": token, "user": {k: u[k] for k in ("id", "username", "email", "name", "role", "warehouse_id", "status")}})
+
+
+@app.post("/api/auth/service-token")
+def auth_service_token(body: dict = None, actor=Depends(require_role("admin"))):
+    """Terbitkan token layanan ber-TTL panjang (khusus admin).
+
+    Token TETAP disimpan sebagai hash SHA-256 di `auth_tokens`; hanya nilai
+    mentah yang dikembalikan sekali di respons ini. TTL default 720 jam (30
+    hari), dibatasi 1 jam .. 365 hari.
+    """
+    body = body if isinstance(body, dict) else {}
+    default_ttl = float(os.getenv("ERP_SERVICE_TOKEN_TTL_HOURS", "720"))
+    try:
+        ttl_hours = float(body.get("ttl_hours", default_ttl))
+    except (TypeError, ValueError):
+        ttl_hours = default_ttl
+    ttl_hours = max(1, min(int(ttl_hours), 24 * 365))
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    token = _issue_token(actor["id"], ttl_hours=ttl_hours)
+    return env({"token": token, "expires_at": expires_at, "ttl_hours": ttl_hours,
+                "user_id": actor["id"],
+                "note": "Simpan sebagai rahasia; hanya hash token yang tersimpan di auth_tokens."})
 
 
 @app.get("/api/auth/users")
@@ -1127,6 +1155,18 @@ async def webhook_wms(body: dict = None, actor=Depends(require_write())):
     event = body.get("event", "")
     data = body.get("data") or {}
     event_id = body.get("event_id") or f"evt-{int(time.time() * 1000)}"
+    # Audit pemanggil (29 Des 2026): tidak ada pemanggil sah yang memakai
+    # payload kosong `{}` sebagai ping; health check memakai GET /healthz.
+    # Karena itu payload tanpa event sah ditolak 422, bukan dicatat sebagai
+    # ping `applied=false` yang mengotori audit webhook_events.
+    VALID_EVENTS = ("stock.updated", "inventory.updated",
+                    "order.status_changed", "order.status_updated", "order.updated")
+    if event not in VALID_EVENTS:
+        return JSONResponse(status_code=422, content=_err_env(
+            422,
+            "Payload kosong atau event tidak sah; sertakan event yang dikenali",
+            "Empty payload or unknown event; include a valid event",
+            {"applied": False, "reason": "NO_STATUS_ATTR", "event": event}))
     # idempotence: event_id sudah pernah diproses -> jangan mutasi ulang (cegah dobel potong)
     c = conn()
     dup = c.execute("SELECT effect FROM webhook_events WHERE event_id=?", (event_id,)).fetchone()
@@ -1231,14 +1271,17 @@ async def reconcile_orders(actor=Depends(require_write())):
         "WHERE status IN ('sent','completed') AND (sent_at IS NULL OR sent_at='')").rowcount
 
     rows = cur.execute(
-        "SELECT reference_no, status, order_at FROM orders "
+        "SELECT reference_no, status, order_at, sent_at FROM orders "
         f"WHERE (status IN ({','.join('?' * len(OPEN_STATUSES))}) "
         "OR status='sent') "
         "AND (status='sent' OR sent_at IS NULL OR sent_at='')", OPEN_STATUSES).fetchall()
 
     marked = 0
     for r in rows:
-        age = _age_days(r["order_at"], now)
+        # STALLED_SENT_OVER_SLA diukur dari sent_at; order pra-sent belum punya
+        # sent_at sehingga tetap memakai order_at.
+        basis = r["sent_at"] if r["status"] == "sent" and r["sent_at"] else r["order_at"]
+        age = _age_days(basis, now)
         if age is None or age <= SLA_DAYS:
             continue
         # Order yang sudah `sent` punya sent_at; yang tertunda adalah waktu
@@ -1516,13 +1559,34 @@ def shipment_exceptions_list(limit: int = 100, ref: str = ""):
 def order_exceptions_list(limit: int = 50):
     """Daftar order terbuka yang mandek (jejak C-07). Read-only."""
     limit = max(1, min(limit, 500))
+    now = datetime.now(timezone.utc)
     try:
-        rows = q("SELECT reference_no, status, order_at, age_days, reason, first_seen, last_seen "
-                 "FROM order_exceptions ORDER BY age_days DESC LIMIT ?", (limit,))
+        rows = q("SELECT e.reference_no, e.status, e.order_at, e.age_days, e.reason, "
+                 "e.first_seen, e.last_seen, o.sent_at AS live_sent_at, "
+                 "o.order_at AS live_order_at FROM order_exceptions e "
+                 "LEFT JOIN orders o ON o.reference_no = e.reference_no "
+                 "ORDER BY e.age_days DESC LIMIT ?", (limit,))
     except Exception:
         rows = []
-    return env(rows, {"count": len(rows), "sla_days": SLA_DAYS,
-                      "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    # Umur dihitung ulang saat dibaca supaya tidak membeku pada tanggal
+    # rekonsiliasi terakhir. STALLED_SENT_OVER_SLA memakai sent_at; pra-sent
+    # memakai order_at.
+    out = []
+    for r in rows:
+        rr = dict(r)
+        basis_reason = rr.get("reason")
+        sent_at = rr.pop("live_sent_at", None)
+        live_order_at = rr.pop("live_order_at", None)
+        basis = sent_at if basis_reason == REASON_STALLED_SENT and sent_at else (
+            live_order_at or rr.get("order_at"))
+        age = _age_days(basis, now)
+        if age is not None:
+            rr["age_days"] = round(age, 1)
+        rr["age_basis"] = "sent_at" if basis_reason == REASON_STALLED_SENT and sent_at else "order_at"
+        out.append(rr)
+    out.sort(key=lambda x: float(x.get("age_days") or 0), reverse=True)
+    return env(out, {"count": len(out), "sla_days": SLA_DAYS,
+                     "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
 
 
 # ============================ Webhook untuk storefront ============================
