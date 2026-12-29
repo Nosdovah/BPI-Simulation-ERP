@@ -131,12 +131,26 @@ def _auth_err(status, id_msg, en_msg):
 
 
 def _verify_hmac(raw_body: bytes, signature: str | None) -> bool:
-    """Verifikasi HMAC-SHA256 atas raw body (jalur HMAC untuk push storefront -> ERP)."""
-    if not signature or not ERP_WEBHOOK_SECRET:
+    """Verifikasi HMAC-SHA256 atas raw body (jalur HMAC untuk push storefront -> ERP).
+
+    Satu secret bersama dipakai untuk dua arah: Webstore menandatangani push
+    outbound ERP dengan `ERP_PUSH_WEBHOOK_SECRET`, lalu memakai secret yang sama
+    untuk memanggil endpoint tulis ERP. Terima kedua nama env supaya deployment
+    yang hanya memasang secret push tetap bisa memverifikasi checkout.
+    """
+    if not signature:
+        return False
+    candidates = [s for s in (os.getenv("ERP_WEBHOOK_SECRET", ""),
+                              os.getenv("ERP_PUSH_WEBHOOK_SECRET", "")) if s]
+    if not candidates:
         return False
     provided = signature[7:] if signature.startswith("sha256=") else signature
-    expected = hmac.new(ERP_WEBHOOK_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(provided.strip(), expected)
+    provided = provided.strip()
+    for secret in candidates:
+        expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(provided, expected):
+            return True
+    return False
 
 
 def _err_env(status, id_msg, en_msg, data=None):
