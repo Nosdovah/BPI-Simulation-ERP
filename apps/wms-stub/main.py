@@ -1957,6 +1957,7 @@ def _load_bundle_bom():
             "component_id": r["product_id"],
             "component_sku": r["canonical_sku"] or r["component_sku"],
             "component_sku_stored": r["component_sku"],
+            "component_found": r["canonical_sku"] is not None,
             "multiplier_qty": int(r["multiplier_qty"] or 1)})
     bundles = [(r["id"], r["sku"]) for r in cur.execute(
         "SELECT id, sku FROM product_variants WHERE is_bundle=1")]
@@ -1978,18 +1979,27 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
     """
     stocks, comps, bundles = _load_bundle_bom()
     out = []
+    self_ref_count = 0
+    dangling_component_count = 0
     for bid, bsku in bundles:
         bom = comps.get(bid, [])
         as_is = stocks.get(bid, 0)
         cap = _bundle_capacity(stocks, bom)
         if cap is None:            # bundle tanpa BOM: fail closed
             cap = 0
-        detail = [{"component_id": c["component_id"],
-                   "component_sku": c["component_sku"],
-                   "multiplier": c["multiplier_qty"],
-                   "stock": stocks.get(c["component_id"], 0),
-                   "sku_mismatch": c["component_sku"] != c["component_sku_stored"]}
-                  for c in bom]
+        detail = []
+        for c in bom:
+            self_ref = c["component_id"] == bid or c["component_sku"] == bsku
+            dangling = not c["component_found"]
+            self_ref_count += int(self_ref)
+            dangling_component_count += int(dangling)
+            detail.append({"component_id": c["component_id"],
+                           "component_sku": c["component_sku"],
+                           "multiplier": c["multiplier_qty"],
+                           "stock": stocks.get(c["component_id"], 0),
+                           "sku_mismatch": c["component_sku"] != c["component_sku_stored"],
+                           "self_reference": self_ref,
+                           "dangling_component": dangling})
         out.append({"sku": bsku, "is_bundle": True,
                     "stock_as_is": as_is, "stock_to_be": cap,
                     "sellable": cap,
@@ -2008,6 +2018,8 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
         "summary": {"total_bundles": len(out), "oversell": oversell,
                     "understate": understate, "matched": matched,
                     "bom_sku_mismatch_rows": mismatch_rows,
+                    "self_ref_count": self_ref_count,
+                    "dangling_component_count": dangling_component_count,
                     "zero_sellable": sum(1 for b in out if b["sellable"] <= 0)},
         "bundles": out[:limit],
     })
