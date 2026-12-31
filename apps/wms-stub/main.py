@@ -1318,6 +1318,117 @@ async def webhook_wms(body: dict = None, actor=Depends(require_write())):
                 "effect": effect, "total_events": total, "push": push})
 
 
+WEBHOOK_GUARD_REASONS = ("out_of_order", "status_regression", "STALE_DELIVERY",
+                         "duplicate", "duplicate_event", "quota_manual_disabled")
+
+
+def _webhook_event_summary(row):
+    """Metadata event non-sensitif; payload mentah tidak pernah dikembalikan."""
+    try:
+        effect = json.loads(row["effect"] or "{}")
+    except (TypeError, ValueError):
+        effect = {}
+    if not isinstance(effect, dict):
+        effect = {}
+    applied = bool(row["applied"])
+    raw_reason = str(effect.get("reason") or "").strip()
+    note = str(effect.get("note") or "").lower()
+    reason = raw_reason or None
+    if applied:
+        status = "applied"
+        reason = None
+    elif reason in WEBHOOK_GUARD_REASONS:
+        status = "guard_rejected"
+    elif not reason and ("idempotent" in note or "sudah diproses" in note):
+        status = "guard_rejected"
+        reason = "duplicate"
+    elif reason:
+        status = "defect"
+    else:
+        status = "unclassified_failed"
+        reason = "unclassified"
+    received = row["received_at"] or ""
+    return {
+        "id": row["id"],
+        "event_id": row["event_id"],
+        "event": row["event"],
+        "timestamp": received,
+        "created_at": received,
+        "applied": applied,
+        "status": status,
+        "reason": reason,
+    }
+
+
+@app.get("/api/webhooks/wms/telemetry")
+async def webhook_wms_telemetry(limit: int = 100, actor=Depends(require_role())):
+    """Sumber entries[] + daily_series[] persisten untuk Webstore (read-only).
+
+    Klasifikasi eksplisit:
+      - applied_events: applied=1
+      - guard_rejected_events: penolakan proteksi sah (out_of_order,
+        status_regression, STALE_DELIVERY, duplicate, quota_manual_disabled)
+      - defect_events: applied=0 dengan reason terstruktur di luar guard
+      - unclassified_failed_events: applied=0 tanpa reason yang dapat
+        diklasifikasikan
+    Total n_i = applied + defect + guard_rejected + unclassified_failed.
+    """
+    limit = max(1, min(int(limit or 100), 500))
+    rows = q("SELECT id, event_id, event, applied, effect, received_at "
+             "FROM webhook_events ORDER BY id DESC")
+    summaries = [_webhook_event_summary(r) for r in rows]
+    daily = {}
+    totals = {"applied": 0, "defect": 0, "guard": 0, "unclassified": 0}
+    for item in summaries:
+        status = item["status"]
+        if status == "applied":
+            totals["applied"] += 1
+        elif status == "guard_rejected":
+            totals["guard"] += 1
+        elif status == "defect":
+            totals["defect"] += 1
+        else:
+            totals["unclassified"] += 1
+        date = (item["created_at"] or "")[:10] or "unknown"
+        bucket = daily.setdefault(date, {
+            "date": date, "total_events": 0, "applied_events": 0,
+            "defect_events": 0, "guard_rejected_events": 0,
+            "unclassified_failed_events": 0,
+        })
+        bucket["total_events"] += 1
+        key = {"applied": "applied_events", "defect": "defect_events",
+               "guard_rejected": "guard_rejected_events",
+               "unclassified_failed": "unclassified_failed_events"}[status]
+        bucket[key] += 1
+    daily_series = [daily[k] for k in sorted(daily)]
+    entries = summaries[:limit]
+    return env({
+        "entries": entries,
+        "daily_series": daily_series,
+        "metadata": {
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": "erp_persistent_webhook_events",
+            "timezone": "UTC",
+            "entries_limit": limit,
+            "entries_count": len(entries),
+            "entries_total": len(summaries),
+            "total_unfiltered_events": len(summaries),
+            "applied_events": totals["applied"],
+            "defect_events": totals["defect"],
+            "guard_rejected_events": totals["guard"],
+            "excluded_guard_events": totals["guard"],
+            "unclassified_failed_events": totals["unclassified"],
+            "definitions": {
+                "defect_events": "applied=0 dengan reason terstruktur di luar daftar guard_reasons",
+                "guard_rejected_events": "applied=0 dengan reason proteksi sah; tidak dihitung sebagai defect",
+                "guard_reasons": list(WEBHOOK_GUARD_REASONS),
+                "unclassified_failed_events": "applied=0 tanpa reason yang dapat diklasifikasikan",
+                "duplicate": "event_id yang sudah diproses (idempotent) atau reason duplicate/duplicate_event",
+            },
+        },
+    })
+
+
 @app.get("/api/webhooks/wms")
 async def webhook_wms_get(limit: int = 50):
     rows = q("SELECT id, event_id, event, applied, effect, received_at FROM webhook_events "
