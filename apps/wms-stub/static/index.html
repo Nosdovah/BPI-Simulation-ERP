@@ -119,6 +119,21 @@
   .tbl-plain tr:last-child td{border-bottom:0}
   .tbl-plain td:first-child{font-weight:800;color:var(--navy)}
   .tbl-plain .num{font-variant-numeric:tabular-nums;font-weight:700}
+  .bom-kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+  .bom-kpi{border:1px solid var(--line);border-radius:12px;padding:14px;background:#fff;min-width:0}
+  .bom-kpi .khead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .bom-kpi .kid{font-size:10.5px;font-weight:900;letter-spacing:.06em;color:#8FA2AE}
+  .bom-kpi h4{font-size:13.5px;font-weight:800;color:var(--navy);margin:0}
+  .bom-kpi .val{font-size:20px;font-weight:900;color:var(--navy);margin:6px 0 4px;line-height:1.2;font-variant-numeric:tabular-nums}
+  .bom-kpi .def,.bom-kpi .meta{font-size:11.5px;line-height:1.5;color:var(--mut)}
+  .bom-kpi .meta{margin-top:5px}
+  .bom-badge{display:inline-block;padding:2px 8px;border-radius:6px;font-size:10.5px;font-weight:800;letter-spacing:.02em}
+  .bom-badge.warn{background:#FFF4E0;color:#9A6400}
+  .bom-badge.alert{background:var(--red-soft);color:var(--red)}
+  .bom-badge.ok{background:var(--green-soft);color:var(--green)}
+  .bom-badge.neutral{background:#EEF3F9;color:#4A6C8C}
+  .bom-detail-row td:first-child{padding-left:18px!important}
+  .bom-note{font-size:11.5px;line-height:1.5;color:var(--mut);margin-top:6px}
 
   /* ===== module index ===== */
   .mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:16px;margin-top:6px}
@@ -249,6 +264,7 @@
     .uname{display:none}
     .page{padding:16px 16px 48px}
     .home-grid{grid-template-columns:1fr}
+    .bom-kpi-grid{grid-template-columns:1fr}
   }
   @media(max-width:720px){
     .pagehead h1{font-size:22px}
@@ -338,7 +354,7 @@
         </button>
       </div>
 
-      <div class="sectitle">Current Day Statistic</div>
+      <div class="sectitle">STATISTIK KUMULATIF</div>
       <div class="home-grid">
         <div class="card">
           <h3>Status Pesanan</h3>
@@ -387,9 +403,21 @@
         </div>
         <div class="card">
           <h3>Bundling (TO-BE)</h3>
-          <div class="sub">Kuota bundel dibanding kapasitas komponen (BOM)</div>
+          <div class="sub" id="homeBundleSub">Kuota bundel dibanding kapasitas komponen (BOM)</div>
           <div class="tbl-plain" id="homeBundle"><span style="color:var(--mut)">Memuat…</span></div>
         </div>
+      </div>
+
+      <div class="sectitle">KPI Modul BOM (TO-BE)</div>
+      <div class="card" style="padding:18px 20px">
+        <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
+          <div>
+            <h3>Kesiapan KPI Modul BOM</h3>
+            <div class="sub" style="margin-bottom:0">Enam indikator dengan definisi, target/ambang, timestamp live, frekuensi, dan pemilik tindak lanjut.</div>
+          </div>
+          <div id="bomKpiUpdated" style="font-size:11.5px;color:var(--mut);text-align:right;line-height:1.5">Memuat…</div>
+        </div>
+        <div id="bomKpiGrid" class="bom-kpi-grid"><span style="color:var(--mut);font-size:12.5px">Memuat KPI BOM…</span></div>
       </div>
     </section>
 
@@ -893,20 +921,119 @@ async function loadHomeInventory(){
     $('#homeStock').innerHTML = `<span style="color:var(--red)">Error: ${esc(e.message)}</span>`;
   }
 
-  // Ringkasan bundling TO-BE
+  // Ringkasan bundling TO-BE + indikator KPI Modul BOM
   try{
     const j = await api('/api/to-be/bundle-stock?limit=1');
-    const s = j.data.summary||{};
+    const d = j.data || {};
+    const s = d.summary || {};
+    const meta = d.kpi_meta || {};
+    const matched = Number(s.matched) || 0;
+    const totalBundles = Number(s.total_bundles) || 0;
+    const oversell = Number(s.oversell) || 0;
+    const understate = Number(s.understate) || 0;
+    const zeroSellable = Number(s.zero_sellable) || 0;
+    const ratio = totalBundles ? (matched / totalBundles * 100).toFixed(1).replace('.', ',') : '0,0';
+    $('#homeBundleSub').textContent =
+      `Rasio matched/total_bundles: ${fmt(matched)}/${fmt(totalBundles)} (${ratio}%) — perbandingan kuota lama vs BOM`;
     const rows = [
-      ['Total bundle', s.total_bundles, ''],
-      ['Sesuai kapasitas komponen', s.matched, 'var(--green)'],
-      ['Kuota melebihi kapasitas (oversell)', s.oversell, 'var(--red)'],
-      ['Kuota di bawah kapasitas (understate)', s.understate, '#A67C00'],
-      ['Tidak dapat dijual', s.zero_sellable, 'var(--red)']
-    ].map(r=>`<tr><td>${esc(r[0])}</td><td class="num" style="${r[2]?`color:${r[2]}`:''}">${fmt(r[1])}</td></tr>`).join('');
-    $('#homeBundle').innerHTML = `<table><thead><tr><th>Kategori</th><th>Jumlah SKU</th></tr></thead><tbody>${rows}</tbody></table>`;
+      ['Total bundle', totalBundles, ''],
+      ['Sesuai kapasitas komponen', matched, 'var(--green)'],
+      ['Kuota AS-IS melebihi kapasitas TO-BE (gap statis, bukan oversell transaksi)', oversell, 'var(--red)'],
+      ['Kuota di bawah kapasitas (understate)', understate, '#A67C00'],
+      [`Tidak dapat dijual (${fmt(zeroSellable)})`, zeroSellable, 'var(--red)']
+    ].map((r, idx)=>`<tr${idx===4?' class="bom-detail-row"':''}><td>${esc(r[0])}</td><td class="num" style="${r[2]?`color:${r[2]}`:''}">${fmt(r[1])}</td></tr>`).join('');
+    $('#homeBundle').innerHTML =
+      `<table><thead><tr><th>Kategori</th><th>Jumlah SKU</th></tr></thead><tbody>${rows}</tbody></table>` +
+      `<div class="bom-note">Catatan: “Tidak dapat dijual” (${fmt(zeroSellable)}) adalah irisan dari 3 kategori utama — ` +
+      `${fmt(matched)} + ${fmt(oversell)} + ${fmt(understate)} = ${fmt(totalBundles)}. Angka ini bukan gap tambahan.</div>`;
+
+    const generatedAt = d.generated_at || meta.generated_at || '—';
+    const frequency = meta.frequency || 'live per request';
+    const freshness = d.freshness || {};
+    const neg = Number(s.negative_stock_variants ?? d.negative_stock_variants ?? 0) || 0;
+    const selfRef = Number(s.self_ref_count) || 0;
+    const dangling = Number(s.dangling_component_count) || 0;
+    const mismatch = Number(s.bom_sku_mismatch_rows) || 0;
+    const totalBom = Number(s.total_bom_rows ?? d.total_bom_rows ?? 0) || 0;
+    const pids = Array.isArray(s.dangling_component_product_ids) ? s.dangling_component_product_ids
+      : (Array.isArray(d.dangling_component_product_ids) ? d.dangling_component_product_ids : []);
+    const quota422 = s.quota_manual_disabled_422 ?? d.quota_manual_disabled_422;
+    const stockCross = meta.stock_display_crosscheck || {};
+    const bomAlert = selfRef > 3 || dangling > 3 || mismatch > 0;
+    const bomBadge = bomAlert
+      ? '<span class="bom-badge alert">ALERT</span>'
+      : ((selfRef || dangling || mismatch) ? '<span class="bom-badge warn">PERINGATAN WARISAN</span>'
+                                           : '<span class="bom-badge ok">SEHAT</span>');
+    const freshConfigured = Boolean(freshness.configured);
+    const freshFetched = freshness.fetched === true;
+    const overlayTtl = Number(freshness.overlay_ttl_seconds) || 30;
+    const catalogTtl = Number(freshness.catalog_ttl_seconds) || 120;
+    const freshnessText = freshFetched
+      ? `generated_at live: ${esc(generatedAt)} · frekuensi: ${esc(frequency)} · TTL overlay ≤ ${overlayTtl} dtk dan katalog ≤ ${catalogTtl} dtk ditarik dari Webstore.`
+      : (freshConfigured
+        ? `generated_at live: ${esc(generatedAt)} · frekuensi: ${esc(frequency)} · env URL Webstore ada tetapi penarikan freshness belum berhasil; rujukan jujur: /api/catalog/freshness Webstore (target TTL overlay ≤30 dtk, katalog ≤120 dtk).`
+        : `generated_at live: ${esc(generatedAt)} · frekuensi: ${esc(frequency)} · env URL Webstore belum diatur sehingga belum ditarik ERP; rujukan jujur: /api/catalog/freshness Webstore (target TTL overlay ≤30 dtk, katalog ≤120 dtk).`);
+    const quotaAvailable = typeof quota422 === 'number' && Number.isFinite(quota422) && quota422 > 0;
+    const quotaText = quotaAvailable
+      ? `${fmt(quota422)} penolakan 422 QUOTA_MANUAL_DISABLED tercatat di audit_log ERP.`
+      : 'Tercatat di audit log Webstore (belum disinkronkan ke ERP).';
+
+    function kpiCard(id, code, title, badge, val, def, metaText){
+      return `<div class="bom-kpi" id="${id}">` +
+        `<div class="khead"><span class="kid">${code}</span>${badge || ''}</div>` +
+        `<h4>${title}</h4><div class="val">${val}</div>` +
+        `<div class="def">${def}</div><div class="meta">${metaText}</div></div>`;
+    }
+
+    $('#bomKpiUpdated').innerHTML =
+      `generated_at live: <b>${esc(generatedAt)}</b><br>frekuensi: ${esc(frequency)}`;
+    $('#bomKpiGrid').innerHTML = [
+      kpiCard('kpi-bom-01', 'KPI-BOM-01', 'Kesesuaian stockDisplay Webstore ↔ BOM',
+        '<span class="bom-badge neutral">BELUM TERUKUR</span>',
+        'Belum terukur otomatis di ERP',
+        `Definisi: ${esc(stockCross.status || 'Belum terukur otomatis di ERP')} — ERP belum menarik stockDisplay Webstore. `
+          + `Rumus: <b>stockDisplay == stock_to_be == sellable</b>.`,
+        `Target: <b>100%</b> varian/bundle cocok · ambang: &lt;100% = selisih tampilan · `
+          + `terpisah dari matched/total_bundles · Pemilik: Tim Webstore (katalog) + ERP.`),
+      kpiCard('kpi-bom-02', 'KPI-BOM-02', 'Oversell transaksi aktual (stok negatif)',
+        '<span class="bom-badge '+(neg>0?'alert':'ok')+'">'+(neg>0?'ALERT':'TARGET')+'</span>',
+        `${fmt(neg)} varian`,
+        `Definisi: jumlah varian dengan total stok tersedia &lt; 0 di DB ERP (indikasi oversell transaksi aktual, `
+          + `bukan gap kuota statis).`,
+        `Target: <b>0 varian</b> · ambang: &gt;0 = ALERT · terpisah dari gap statis `
+          + `${fmt(oversell)} SKU · Pemilik: Tim Gudang/ERP.`),
+      kpiCard('kpi-bom-03', 'KPI-BOM-03', 'Kuota AS-IS vs kapasitas TO-BE',
+        '<span class="bom-badge neutral">GAP STATIS</span>',
+        `${fmt(matched)}/${fmt(totalBundles)} <span style="font-size:12px;font-weight:700">(${ratio}%)</span>`,
+        `Definisi: rasio matched/total_bundles sebagai perbandingan kuota lama (AS-IS) vs kapasitas BOM (TO-BE). `
+          + `Kuota AS-IS melebihi kapasitas TO-BE (gap statis, bukan oversell transaksi): <b>${fmt(oversell)}</b> SKU.`,
+        `Target: <b>100% matched</b> · ambang gap statis: 0 SKU oversell kuota, 0 understate · `
+          + `baris “Tidak dapat dijual” (${fmt(zeroSellable)}) adalah irisan dari ${fmt(matched)} + ${fmt(oversell)} + ${fmt(understate)} = ${fmt(totalBundles)} · `
+          + `Pemilik: Tim Katalog/ERP (Master BOM).`),
+      kpiCard('kpi-bom-04', 'KPI-BOM-04', 'Kesehatan warisan BOM',
+        bomBadge,
+        `self_ref_count=${selfRef} · dangling_component_count=${dangling}${pids.length?' ('+pids.map(x=>'product_id='+esc(x)).join(', ')+')':''} · bom_sku_mismatch_rows=${mismatch} · total_bom_rows=${fmt(totalBom)}`,
+        `Definisi: cacat warisan BOM — komponen menunjuk diri sendiri, komponen dangling (product_id tidak ada), `
+          + `dan baris SKU tidak kanonik.`,
+        `Target/ambang: <b>0/0/0</b> · baseline warisan 3/3/0 = PERINGATAN WARISAN; ALERT bila salah satu bertambah · `
+          + `total BOM ${fmt(totalBom)} baris · Pemilik: Tim Master Data ERP.`),
+      kpiCard('kpi-bom-05', 'KPI-BOM-05', 'Freshness overlay & katalog',
+        '<span class="bom-badge '+(freshFetched?'ok':'neutral')+'">'+(freshFetched?'LIVE':'RUJUKAN')+'</span>',
+        'live per request',
+        `${freshnessText}`,
+        `Target/ambang: TTL overlay ≤30 dtk dan katalog ≤120 dtk · frekuensi: live per request (dimuat ulang saat #/beranda dibuka) · `
+          + `Pemilik: Tim Integrasi Webstore–ERP.`),
+      kpiCard('kpi-bom-06', 'KPI-BOM-06', 'Penolakan kuota manual bundle',
+        '<span class="bom-badge neutral">'+(quotaAvailable?'ERP':'WEBSTORE')+'</span>',
+        quotaAvailable ? `${fmt(quota422)} penolakan` : 'Belum tersinkron ke ERP',
+        `Definisi: jumlah penolakan HTTP 422 QUOTA_MANUAL_DISABLED yang hanya ditampilkan bila tersedia di DB ERP.`,
+        `Target/ambang: 0 penolakan manual (kuota manual dinonaktifkan) · ${esc(quotaText)} · `
+          + `Pemilik: Tim Audit/QA Webstore.`)
+    ].join('');
   }catch(e){
     $('#homeBundle').innerHTML = `<span style="color:var(--red)">Error: ${esc(e.message)}</span>`;
+    $('#bomKpiGrid').innerHTML = `<span style="color:var(--red)">Error: ${esc(e.message)}</span>`;
+    $('#bomKpiUpdated').textContent = 'Gagal memuat KPI BOM';
   }
 }
 

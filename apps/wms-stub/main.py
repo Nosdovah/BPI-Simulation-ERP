@@ -2076,6 +2076,54 @@ def _load_bundle_bom():
     return stocks, comps, bundles
 
 
+def _bom_webstore_freshness():
+    """Status freshness Webstore bersifat aditif.
+
+    ERP hanya menarik `/api/catalog/freshness` bila URL Webstore dikonfigurasi
+    lewat env. Tanpa env, angka TTL tetap ditampilkan sebagai rujukan jujur,
+    bukan dikarang seolah-olah sudah terverifikasi dari ERP.
+    """
+    base = (os.getenv("OSR_WEBSTORE_URL") or os.getenv("WEBSTORE_URL") or "").strip().rstrip("/")
+    info = {
+        "configured": bool(base),
+        "source": "webstore" if base else "not_configured",
+        "reference_endpoint": "/api/catalog/freshness",
+        "overlay_ttl_seconds": 30,
+        "catalog_ttl_seconds": 120,
+        "fetched": False,
+        "fetched_at": None,
+        "catalog_fresh": None,
+        "stock_overlay_fresh": None,
+        "note": ("Dirujuk dari /api/catalog/freshness Webstore; ERP belum menarik data live."
+                 if not base else "Menarik /api/catalog/freshness Webstore."),
+    }
+    if not base:
+        return info
+    try:
+        r = httpx.get(f"{base}/api/catalog/freshness", timeout=1.5, follow_redirects=True)
+        if r.status_code == 200:
+            raw = r.json() if r.content else {}
+            j = raw if isinstance(raw, dict) else {}
+            cat_val = j.get("catalog")
+            ov_val = j.get("stock_overlay")
+            cat = cat_val if isinstance(cat_val, dict) else {}
+            ov = ov_val if isinstance(ov_val, dict) else {}
+            info.update({
+                "fetched": True,
+                "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "catalog_fresh": cat.get("fresh"),
+                "stock_overlay_fresh": ov.get("fresh"),
+                "catalog_ttl_seconds": cat.get("ttl_seconds", info["catalog_ttl_seconds"]),
+                "overlay_ttl_seconds": ov.get("ttl_seconds", info["overlay_ttl_seconds"]),
+                "note": "Freshness Webstore berhasil ditarik ERP.",
+            })
+        else:
+            info["note"] = f"Webstore freshness HTTP {r.status_code}; memakai rujukan endpoint."
+    except Exception:
+        info["note"] = "Webstore freshness belum bisa ditarik; memakai rujukan endpoint."
+    return info
+
+
 @app.get("/api/to-be/bundle-stock")
 def to_be_bundle_stock(sku: str = None, limit: int = 200):
     """TO-BE: kapasitas rakitan dari BOM vs kuota AS-IS, dengan dua jaminan pass 34.
@@ -2092,6 +2140,7 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
     out = []
     self_ref_count = 0
     dangling_component_count = 0
+    dangling_product_ids = set()
     for bid, bsku in bundles:
         bom = comps.get(bid, [])
         as_is = stocks.get(bid, 0)
@@ -2104,6 +2153,8 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
             dangling = not c["component_found"]
             self_ref_count += int(self_ref)
             dangling_component_count += int(dangling)
+            if dangling:
+                dangling_product_ids.add(c["component_id"])
             detail.append({"component_id": c["component_id"],
                            "component_sku": c["component_sku"],
                            "multiplier": c["multiplier_qty"],
@@ -2125,13 +2176,54 @@ def to_be_bundle_stock(sku: str = None, limit: int = 200):
     understate = sum(1 for b in out if b["phantom"] < 0)    # kuota < kapasitas (rugi penjualan)
     matched = sum(1 for b in out if b["phantom"] == 0)
     mismatch_rows = sum(1 for b in out for c in b["components"] if c["sku_mismatch"])
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    total_bom_rows = int((q1("SELECT COUNT(*) AS c FROM variant_components") or {}).get("c") or 0)
+    neg_row = q1("SELECT COUNT(*) AS c FROM (SELECT variant_id FROM variant_stocks "
+                 "GROUP BY variant_id HAVING SUM(available) < 0)")
+    negative_stock_variants = int((neg_row or {}).get("c") or 0)
+    dangling_pids = sorted(dangling_product_ids)
+    try:
+        quota_row = q1("SELECT COUNT(*) AS c FROM audit_log WHERE action='quota_manual_rejected' "
+                       "AND detail LIKE '%QUOTA_MANUAL_DISABLED%'")
+        quota_manual_disabled_422 = int((quota_row or {}).get("c") or 0)
+    except Exception:
+        quota_manual_disabled_422 = 0
+    zero_sellable = sum(1 for b in out if b["sellable"] <= 0)
     return env({
         "summary": {"total_bundles": len(out), "oversell": oversell,
                     "understate": understate, "matched": matched,
                     "bom_sku_mismatch_rows": mismatch_rows,
                     "self_ref_count": self_ref_count,
                     "dangling_component_count": dangling_component_count,
-                    "zero_sellable": sum(1 for b in out if b["sellable"] <= 0)},
+                    "dangling_component_product_ids": dangling_pids,
+                    "zero_sellable": zero_sellable,
+                    "total_bom_rows": total_bom_rows,
+                    "negative_stock_variants": negative_stock_variants,
+                    "quota_manual_disabled_422": quota_manual_disabled_422 if quota_manual_disabled_422 > 0 else None,
+                    "quota_manual_disabled_source": ("erp_audit_log" if quota_manual_disabled_422 > 0
+                                                     else "webstore_audit_log_not_synced")},
+        "generated_at": generated_at,
+        "total_bom_rows": total_bom_rows,
+        "negative_stock_variants": negative_stock_variants,
+        "dangling_component_product_ids": dangling_pids,
+        "quota_manual_disabled_422": quota_manual_disabled_422 if quota_manual_disabled_422 > 0 else None,
+        "quota_manual_disabled_source": ("erp_audit_log" if quota_manual_disabled_422 > 0
+                                         else "webstore_audit_log_not_synced"),
+        "freshness": _bom_webstore_freshness(),
+        "kpi_meta": {
+            "generated_at": generated_at,
+            "frequency": "live per request; UI memuat ulang saat #/beranda dibuka",
+            "overlay_ttl_seconds": 30,
+            "catalog_ttl_seconds": 120,
+            "stock_display_crosscheck": {
+                "measured": False,
+                "status": "Belum terukur otomatis di ERP",
+                "formula": "stockDisplay == stock_to_be == sellable",
+                "target_pct": 100,
+            },
+            "zero_sellable_is_overlap": True,
+            "zero_sellable_note": "Tidak dapat dijual adalah irisan dari tiga kategori utama matched + oversell + understate.",
+        },
         "bundles": out[:limit],
     })
 
